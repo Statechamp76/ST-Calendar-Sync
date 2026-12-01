@@ -67,6 +67,9 @@ function getEventDedupeKey(event) {
     event.end || '',
     // Include the subject so changes propagate to ST (non-private only, since private events are masked).
     event.isPrivate ? '' : (event.subject || ''),
+    // The timesheet code decides whether ServiceTitan capacity deducts the block. Keying on it
+    // rewrites every mapped block once when ST_TIMESHEET_CODE_ID is turned on, off, or changed.
+    `tsc=${String(process.env.ST_TIMESHEET_CODE_ID || '').trim()}`,
   ].join(':');
 }
 
