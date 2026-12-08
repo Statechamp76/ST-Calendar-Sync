@@ -151,9 +151,35 @@ function wait(ms) {
 }
 
 /**
- * Creates a ServiceTitan Non-Job Appointment.
+ * GETs a block right after a write. Never throws: a failed read-back must not fail the sync or cause another write.
+ * @returns {Promise<{capacity: 'kept'|'dropped'|'unread', keyMismatch: boolean}>}
+ */
+async function readBackNonJob(appointmentId, integrationGuid, integrationExternalId) {
+    try {
+        const detail = await getNonJob(appointmentId);
+        if (!detail || typeof detail !== 'object') throw new Error('empty read-back');
+        const keyMismatch = Boolean(integrationGuid && integrationExternalId)
+            && extractIntegrationExternalId(detail, integrationGuid) !== integrationExternalId;
+        if (keyMismatch) {
+            console.warn('servicetitan.externalData.not_persisted', { appointmentId: String(appointmentId) });
+        }
+        return {
+            capacity: detail.removeTechnicianFromCapacityPlanning === true ? 'kept' : 'dropped',
+            keyMismatch,
+        };
+    } catch (error) {
+        console.warn('servicetitan.read_back_failed', {
+            appointmentId: String(appointmentId),
+            statusCode: (error && error.statusCode) || null,
+        });
+        return { capacity: 'unread', keyMismatch: false };
+    }
+}
+
+/**
+ * Creates a ServiceTitan Non-Job Appointment. Never sends a timesheet code (PL-715).
  * @param {object} appointmentData - Data for the new appointment.
- * @returns {Promise<string>} The ID of the newly created appointment.
+ * @returns {Promise<{id: string|number, capacity: string}>} The new id and the capacity read-back.
  */
 async function createNonJob(appointmentData) {
     // Avoid logging appointment names (could contain customer/private data). Keep logs minimal.
@@ -164,86 +190,59 @@ async function createNonJob(appointmentData) {
         allDay: Boolean(appointmentData.allDay),
         showOnTechnicianSchedule: Boolean(appointmentData.showOnTechnicianSchedule),
     });
-    // appointmentData should contain: technicianId, timesheetCodeId, start (ISO), duration (HH:mm:ss), name
-    const basePayload = {
-        technicianId: parseInt(appointmentData.technicianId),
-        start: appointmentData.start, // ISO 8601 string
-        duration: appointmentData.duration, // HH:mm:ss
-        name: appointmentData.name,
-        allDay: Boolean(appointmentData.allDay),
-        showOnTechnicianSchedule: Boolean(appointmentData.showOnTechnicianSchedule),
-        clearDispatchBoard: Boolean(appointmentData.clearDispatchBoard),
-        clearTechnicianView: Boolean(appointmentData.clearTechnicianView),
-        removeTechnicianFromCapacityPlanning: Boolean(appointmentData.removeTechnicianFromCapacityPlanning),
-        active: appointmentData.active !== false,
-    };
-
-    const timesheetCodeId = Number.parseInt(String(appointmentData.timesheetCodeId || ''), 10);
-    if (Number.isFinite(timesheetCodeId) && timesheetCodeId > 0) {
-        basePayload.timesheetCodeId = timesheetCodeId;
-    }
-
+    const basePayload = buildBasePayload(appointmentData);
     const integrationGuid = String(appointmentData.integrationApplicationGuid || '').trim();
     const integrationExternalId = String(appointmentData.integrationExternalId || '').trim();
 
     const candidates = buildIntegrationPayloadCandidates(basePayload, integrationGuid, integrationExternalId);
     let lastError = null;
     for (const payload of candidates) {
+        let response;
         try {
-            const response = await stApiRequest('/non-job-appointments', {
+            response = await stApiRequest('/non-job-appointments', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             });
-            console.log('Non-Job Appointment created:', response.id);
-
-            // Verify ServiceTitan actually persisted our integration stable key.
-            if (integrationGuid && integrationExternalId) {
-                try {
-                    const detail = await getNonJob(response.id);
-                    const found = extractIntegrationExternalId(detail, integrationGuid);
-                    if (found !== integrationExternalId) {
-                        if (isStrictExternalDataEnforced()) {
-                            // Strict mode: rollback immediately.
-                            await deleteNonJob(response.id);
-                            throw new Error('ServiceTitan did not persist integration externalData stable key');
-                        }
-                        // Fail-open mode: keep created record to avoid data loss when tenant doesn't persist externalData.
-                        console.warn('servicetitan.externalData.not_persisted.create', {
-                            appointmentId: String(response.id),
-                        });
-                    }
-                } catch (verifyError) {
-                    if (isStrictExternalDataEnforced()) {
-                        // Strict mode: ensure created record doesn't remain.
-                        try {
-                            await deleteNonJob(response.id);
-                        } catch {
-                            // ignore - deleteNonJob already handles 404
-                        }
-                        throw verifyError;
-                    }
-                    console.warn('servicetitan.externalData.verify_failed.create', {
-                        appointmentId: String(response.id),
-                        message: verifyError.message,
-                    });
-                }
-            }
-            return response.id;
         } catch (e) {
             lastError = e;
+            continue;
         }
+        console.log('Non-Job Appointment created:', response.id);
+
+        const { capacity, keyMismatch } = await readBackNonJob(response.id, integrationGuid, integrationExternalId);
+        if (!keyMismatch || !isStrictExternalDataEnforced()) {
+            return { id: response.id, capacity };
+        }
+        // Strict mode: roll back, then try the next shape. A failed rollback throws, so no second block is made.
+        await deleteNonJob(response.id);
+        lastError = new Error('ServiceTitan did not persist integration externalData stable key');
     }
 
     throw lastError || new Error('Failed to create non-job appointment');
 }
 
 /**
- * Updates an existing ServiceTitan Non-Job Appointment.
+ * Updates a ServiceTitan Non-Job Appointment: GET, merge, PUT (a PUT replaces the record). Throws when the block
+ * cannot be read or ServiceTitan refuses the write, so nothing is overwritten blind.
  * @param {string} appointmentId - The ID of the appointment to update.
  * @param {object} updateData - Data to update the appointment with.
- * @returns {Promise<void>}
+ * @returns {Promise<{status: 'updated'|'missing'|'inactive', capacity?: string}>} `missing`: ServiceTitan has no such
+ *   block. `inactive`: saving a block in the ServiceTitan screen deactivates it and makes a copy with a new id, so an
+ *   inactive block is not written (that could bring it back beside the copy).
  */
 async function updateNonJob(appointmentId, updateData) {
+    let current;
+    try {
+        current = await getNonJob(appointmentId);
+    } catch (error) {
+        if (error && error.statusCode === 404) return { status: 'missing' };
+        throw error;
+    }
+    if (!current || typeof current !== 'object' || String(current.id) !== String(appointmentId)) {
+        throw new Error(`Could not read non-job appointment ${appointmentId} before update`);
+    }
+    if (current.active === false) return { status: 'inactive' };
+
     console.log(`Updating Non-Job Appointment ${appointmentId}`, {
         technicianId: updateData.technicianId,
         start: updateData.start,
@@ -251,23 +250,13 @@ async function updateNonJob(appointmentId, updateData) {
         allDay: Boolean(updateData.allDay),
         showOnTechnicianSchedule: Boolean(updateData.showOnTechnicianSchedule),
     });
-    const basePayload = {
-        technicianId: parseInt(updateData.technicianId),
-        start: updateData.start,
-        duration: updateData.duration,
-        name: updateData.name,
-        allDay: Boolean(updateData.allDay),
-        showOnTechnicianSchedule: Boolean(updateData.showOnTechnicianSchedule),
-        clearDispatchBoard: Boolean(updateData.clearDispatchBoard),
-        clearTechnicianView: Boolean(updateData.clearTechnicianView),
-        removeTechnicianFromCapacityPlanning: Boolean(updateData.removeTechnicianFromCapacityPlanning),
-        active: updateData.active !== false,
-    };
-
-    const timesheetCodeId = Number.parseInt(String(updateData.timesheetCodeId || ''), 10);
-    if (Number.isFinite(timesheetCodeId) && timesheetCodeId > 0) {
-        basePayload.timesheetCodeId = timesheetCodeId;
+    const basePayload = buildBasePayload(updateData);
+    // Fields the office can edit and Outlook does not decide keep their ServiceTitan value.
+    for (const field of ['showOnTechnicianSchedule', 'clearTechnicianView']) {
+        if (typeof current[field] === 'boolean') basePayload[field] = current[field];
     }
+    // '' and null differ: the Lex capacity bot treats a null summary as a block made by this sync.
+    if (typeof current.summary === 'string') basePayload.summary = current.summary;
 
     const integrationGuid = String(updateData.integrationApplicationGuid || '').trim();
     const integrationExternalId = String(updateData.integrationExternalId || '').trim();
@@ -280,27 +269,33 @@ async function updateNonJob(appointmentId, updateData) {
                 method: 'PUT',
                 body: JSON.stringify(payload),
             });
-            console.log(`Non-Job Appointment ${appointmentId} updated.`);
-
-            if (integrationGuid && integrationExternalId) {
-                const detail = await getNonJob(appointmentId);
-                const found = extractIntegrationExternalId(detail, integrationGuid);
-                if (found !== integrationExternalId) {
-                    if (isStrictExternalDataEnforced()) {
-                        throw new Error('ServiceTitan did not persist integration externalData stable key on update');
-                    }
-                    console.warn('servicetitan.externalData.not_persisted.update', {
-                        appointmentId: String(appointmentId),
-                    });
-                }
-            }
-            return;
         } catch (e) {
             lastError = e;
+            continue;
         }
+        console.log(`Non-Job Appointment ${appointmentId} updated.`);
+
+        const { capacity, keyMismatch } = await readBackNonJob(appointmentId, integrationGuid, integrationExternalId);
+        if (!keyMismatch || !isStrictExternalDataEnforced()) return { status: 'updated', capacity };
+        lastError = new Error('ServiceTitan did not persist integration externalData stable key on update');
     }
 
     throw lastError || new Error(`Failed to update non-job appointment ${appointmentId}`);
+}
+
+function buildBasePayload(data) {
+    return {
+        technicianId: parseInt(data.technicianId),
+        start: data.start, // ISO 8601 string
+        duration: data.duration, // HH:mm:ss
+        name: data.name,
+        allDay: Boolean(data.allDay),
+        showOnTechnicianSchedule: Boolean(data.showOnTechnicianSchedule),
+        clearDispatchBoard: Boolean(data.clearDispatchBoard),
+        clearTechnicianView: Boolean(data.clearTechnicianView),
+        removeTechnicianFromCapacityPlanning: true,
+        active: data.active !== false,
+    };
 }
 
 /**

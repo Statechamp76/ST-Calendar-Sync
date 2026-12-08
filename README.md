@@ -72,9 +72,9 @@ When doing maintenance or incident response, read that file first for:
 - `ALERT_EMAIL_TO` (optional, requires `SENDGRID_API_KEY`)
 - `ALERT_EMAIL_FROM` (optional, requires `SENDGRID_API_KEY`)
 - `ALERT_COOLDOWN_SECONDS` (optional, default `600`)
-- `ST_CLEAR_DISPATCH_BOARD` (optional, default `true`)
-- `ST_CLEAR_TECHNICIAN_VIEW` (optional, default `false`)
-- `ST_REMOVE_FROM_CAPACITY` (optional, default `true`)
+- `ST_CLEAR_DISPATCH_BOARD` (optional, default `false`; only the value `true` turns "Remove from Dispatch Board" on. A `true` already set on the service still wins)
+- `ST_CLEAR_TECHNICIAN_VIEW` (optional, default `false`; used when a block is created)
+- `ST_TIMESHEET_CODE_ID` and `ST_REMOVE_FROM_CAPACITY` are ignored: no timesheet code is sent, and capacity is always sent `true`
 - `ST_INTEGRATION_APPLICATION_GUID` (optional, default set in code; used for stable-key external data marker)
 - `CANONICAL_HUDDLE_MAILBOX` (optional, default `MBrennan@elevatedroofing.com`)
 - `SALES_HUDDLE_USER_UPNS` (optional, CSV of Outlook UPNs for huddle targeting)
@@ -287,5 +287,7 @@ Sync behavior rules:
 - Events marked `free`/`available` are not created in ServiceTitan; existing mapped records are removed.
 - Events marked `private` are synced to ServiceTitan with the name `Busy`.
 - All synced ServiceTitan non-job appointments are created with:
-  - "Needs a Timesheet?" unchecked (`timesheetCodeId` is omitted)
+  - "Needs a Timesheet?" unchecked (`timesheetCodeId` is never sent)
+  - "Remove from Dispatch Board" off (`clearDispatchBoard: false`)
+  - `removeTechnicianFromCapacityPlanning: true`
   - "Visible to technician schedule in the mobile app" checked (`showOnTechnicianSchedule: true`)
