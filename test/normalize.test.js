@@ -39,7 +39,6 @@ test('normalizeGraphEvent returns expected normalized shape', () => {
 });
 
 test('getEventDedupeKey uses id + lastModifiedDateTime', () => {
-  delete process.env.ST_TIMESHEET_CODE_ID;
   const key = getEventDedupeKey({
     id: 'event-id',
     iCalUId: 'ical-evt',
@@ -54,19 +53,18 @@ test('getEventDedupeKey uses id + lastModifiedDateTime', () => {
 
   assert.equal(
     key,
-    'v3:event-id:ical-evt:2026-02-01T15:30:00.000Z:N:busy:T:2026-02-01T10:00:00.000Z:2026-02-01T11:00:00.000Z:Subj:tsc=',
+    'v3:event-id:ical-evt:2026-02-01T15:30:00.000Z:N:busy:T:2026-02-01T10:00:00.000Z:2026-02-01T11:00:00.000Z:Subj',
   );
 });
 
-test('getEventDedupeKey changes when ST_TIMESHEET_CODE_ID changes, so existing blocks are rewritten', () => {
+test('getEventDedupeKey ignores ST_TIMESHEET_CODE_ID', () => {
   const evt = { id: 'e', iCalUId: 'i', lastModifiedDateTime: 'm', showAs: 'busy', start: 's', end: 'x', subject: 'S' };
   delete process.env.ST_TIMESHEET_CODE_ID;
   const off = getEventDedupeKey(evt);
-  process.env.ST_TIMESHEET_CODE_ID = ' 642061206 ';
+  process.env.ST_TIMESHEET_CODE_ID = '642061206';
   const on = getEventDedupeKey(evt);
   delete process.env.ST_TIMESHEET_CODE_ID;
-  assert.notEqual(off, on);
-  assert.ok(on.endsWith(':tsc=642061206'));
+  assert.equal(off, on);
 });
 
 test('normalizeGraphEvent marks tombstone events', () => {

@@ -4,7 +4,23 @@ Last updated: 2026-02-12 (Firestore migration prep)
 
 This file is the project's "internal memory". When asked about current status, incident runbooks, or how syncing works, consult this file first.
 
-## 2026-10-23 Update: Adaptive Capacity timesheet code
+## 2026-12-08 Update: no timesheet code (PL-715, D-3118)
+
+Operator: the timesheet code must not come through. This replaces the 2026-10-23 note below and PR 5.
+- `timesheetCodeId` is never sent and `ST_TIMESHEET_CODE_ID` is ignored. `clearDispatchBoard` is false unless
+  `ST_CLEAR_DISPATCH_BOARD=true`. `removeTechnicianFromCapacityPlanning: true` is always sent.
+- The code is out of the dedupe key. Stored keys with PR 5's `:tsc=` suffix still match, so the change rewrites no
+  block. Existing blocks keep their code until Outlook changes them or someone clears it.
+- Updates are GET, merge, PUT: `summary`, `showOnTechnicianSchedule` and `clearTechnicianView` keep their ServiceTitan
+  value. If the GET or PUT fails, nothing is created or deleted and the event is retried at the next full pull
+  (nightly). Only a 404 re-creates a block.
+- Saving a block in the ServiceTitan screen deactivates it and makes a copy with a new id. A mapped block that reads
+  `active: false` is left alone (log `sync.upsert.block.inactive`).
+- After each write the block is read back; `sync.capacity.readback` logs sent/kept counts and ids. Kept only means the
+  API returned the flag. It returned true for unticked blocks too (PL-544), so it does not prove the box is ticked.
+- Do not roll back with `git revert` after removing `ST_TIMESHEET_CODE_ID`: the old code would rewrite every block.
+
+## 2026-10-23 Update: Adaptive Capacity timesheet code (superseded 2026-12-08)
 
 Problem: the Dispatch Board box "Include in scheduling and dispatching capacity" is the timesheet
 flag (legacy "Needs a Timesheet"). Adaptive Capacity's planning view only deducts a non-job event
@@ -162,18 +178,17 @@ Rollback plan:
 ## ServiceTitan Payload Behavior
 
 - Default mapping now targets mobile-visible blocking behavior:
-  - `timesheetCodeId` omitted (always; "Needs a Timesheet?" unchecked)
+  - `timesheetCodeId` never sent ("Needs a Timesheet?" unchecked)
   - `showOnTechnicianSchedule: true` (always; visible in mobile tech schedule)
-  - `clearDispatchBoard: true`
+  - `clearDispatchBoard: false`
   - `clearTechnicianView: false`
   - `removeTechnicianFromCapacityPlanning: true`
   - `active: true`
 
 Environment toggles:
 
-- `ST_CLEAR_DISPATCH_BOARD` (default `true`)
+- `ST_CLEAR_DISPATCH_BOARD` (default `false`; only `true` turns it on)
 - `ST_CLEAR_TECHNICIAN_VIEW` (default `false`)
-- `ST_REMOVE_FROM_CAPACITY` (default `true`)
 
 ## Idempotency (Stable Key + External Data)
 

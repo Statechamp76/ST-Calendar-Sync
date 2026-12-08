@@ -67,10 +67,16 @@ function getEventDedupeKey(event) {
     event.end || '',
     // Include the subject so changes propagate to ST (non-private only, since private events are masked).
     event.isPrivate ? '' : (event.subject || ''),
-    // The timesheet code decides whether ServiceTitan capacity deducts the block. Keying on it
-    // rewrites every mapped block once when ST_TIMESHEET_CODE_ID is turned on, off, or changed.
-    `tsc=${String(process.env.ST_TIMESHEET_CODE_ID || '').trim()}`,
   ].join(':');
+}
+
+/**
+ * True when the stored key says this event is already in ServiceTitan unchanged. Keys stored by PR 5
+ * carry a `:tsc=<timesheet code>` suffix, which is ignored so dropping it rewrites no block.
+ */
+function isSameDedupeKey(storedKey, dedupeKey) {
+  const stored = String(storedKey || '');
+  return stored === dedupeKey || stored.startsWith(`${dedupeKey}:tsc=`);
 }
 
 function getStableEventKey(event) {
@@ -89,5 +95,6 @@ function getStableEventKey(event) {
 module.exports = {
   normalizeGraphEvent,
   getEventDedupeKey,
+  isSameDedupeKey,
   getStableEventKey,
 };

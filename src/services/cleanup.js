@@ -451,6 +451,7 @@ async function deleteNonJobsByIds(options = {}) {
 }
 
 module.exports = {
+  isOurSyncLikeAppointment,
   dedupeNonJobsThisWeekForward,
   purgeNonJobsInWindow,
   purgeNonJobsForTechnician,

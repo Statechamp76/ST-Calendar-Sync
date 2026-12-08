@@ -25,18 +25,11 @@ function mapEventToServiceTitanPayloads(event, userConfig) {
 
   // Policy: Outlook is the source of truth; these blocks are always visible on the technician
   // mobile schedule.
+  // Never a timesheet code (PL-715): ST_TIMESHEET_CODE_ID is ignored.
   const showOnTechnicianSchedule = true;
-  // Adaptive Capacity (the Dispatch Board's "Include in scheduling and dispatching capacity" box)
-  // only deducts a non-job event that carries a timesheet code. ST_TIMESHEET_CODE_ID is the
-  // dedicated unpaid "Calendar Block" code. When it is unset we omit `timesheetCodeId` entirely
-  // (some tenants reject a numeric 0), which leaves the box unchecked.
-  const timesheetCodeId = Number.parseInt(String(process.env.ST_TIMESHEET_CODE_ID || '').trim(), 10);
-  const hasTimesheetCode = Number.isFinite(timesheetCodeId) && timesheetCodeId > 0;
-
   // Keep these as configuration knobs; they affect where the blocks show up in ST.
-  const clearDispatchBoard = (String(process.env.ST_CLEAR_DISPATCH_BOARD || '').trim().toLowerCase() === 'false') ? false : true;
+  const clearDispatchBoard = String(process.env.ST_CLEAR_DISPATCH_BOARD || '').trim().toLowerCase() === 'true';
   const clearTechnicianView = (String(process.env.ST_CLEAR_TECHNICIAN_VIEW || '').trim().toLowerCase() === 'true') ? true : false;
-  const removeFromCapacity = (String(process.env.ST_REMOVE_FROM_CAPACITY || '').trim().toLowerCase() === 'false') ? false : true;
 
   return eventBlocks.map((block) => {
     const startDateTime = DateTime.fromISO(block.start, { zone: TIMEZONE });
@@ -45,7 +38,6 @@ function mapEventToServiceTitanPayloads(event, userConfig) {
 
     return {
       technicianId: userConfig.st_technician_id,
-      ...(hasTimesheetCode ? { timesheetCodeId } : {}),
       start: startDateTime.toISO(),
       duration,
       name: subject,
@@ -53,7 +45,8 @@ function mapEventToServiceTitanPayloads(event, userConfig) {
       showOnTechnicianSchedule,
       clearDispatchBoard,
       clearTechnicianView,
-      removeTechnicianFromCapacityPlanning: removeFromCapacity,
+      // Always sent on (PL-715), even if ServiceTitan drops it.
+      removeTechnicianFromCapacityPlanning: true,
       active: true,
     };
   });

@@ -4,7 +4,7 @@ const servicetitan = require('../api/servicetitan');
 const sheets = require('./sheets');
 const stateStore = require('./stateStore');
 const { getSecrets } = require('../utils/secrets');
-const { normalizeGraphEvent, getEventDedupeKey, getStableEventKey } = require('../utils/normalize');
+const { normalizeGraphEvent, getEventDedupeKey, isSameDedupeKey, getStableEventKey } = require('../utils/normalize');
 const { mapEventToServiceTitanPayloads } = require('./mapping');
 const { notifyFailure } = require('./alerts');
 const { loadConfig } = require('../config');
@@ -29,6 +29,8 @@ function createSummary() {
     eventsFetched: 0,
     eventsUpserted: 0,
     eventsSkipped: 0,
+    // removeTechnicianFromCapacityPlanning=true: writes sent, and what ServiceTitan read back.
+    capacity: { sent: 0, kept: 0, droppedIds: [], unreadIds: [] },
     errors: [],
   };
 }
@@ -118,6 +120,7 @@ async function findExistingNonJobByStableKey(userConfig, payload, stableKey) {
 
     try {
       const detail = await servicetitan.getNonJob(id);
+      if (detail && detail.active === false) continue;
       const ext = extractIntegrationExternalId(detail, config.stIntegrationApplicationGuid);
       if (ext && ext === stableKey) {
         console.log('sync.idempotency.hit', {
@@ -148,7 +151,29 @@ async function deleteMappedEvent(userUpn, outlookEventId, existingMapping) {
   await stateStore.markEventMapDeleted(userUpn, outlookEventId, existingMapping.last_hash || '');
 }
 
-async function upsertOneNonJobByStableKey(payload, stableKey) {
+// Adds one write's capacity read-back to the run's counts (ids only).
+function recordCapacity(summary, appointmentId, outcome) {
+  const c = summary.capacity;
+  c.sent += 1;
+  if (outcome === 'kept') c.kept += 1;
+  else if (outcome === 'dropped') c.droppedIds.push(String(appointmentId));
+  else c.unreadIds.push(String(appointmentId));
+}
+
+function addCapacity(total, part) {
+  total.capacity.sent += part.capacity.sent;
+  total.capacity.kept += part.capacity.kept;
+  total.capacity.droppedIds.push(...part.capacity.droppedIds);
+  total.capacity.unreadIds.push(...part.capacity.unreadIds);
+}
+
+async function createBlock(payload, summary) {
+  const { id, capacity } = await servicetitan.createNonJob(payload);
+  recordCapacity(summary, id, capacity);
+  return id;
+}
+
+async function upsertOneNonJobByStableKey(payload, stableKey, summary) {
   const stableKeyHash = hashStableKey(stableKey);
   const payloadWithIntegration = {
     ...payload,
@@ -158,11 +183,12 @@ async function upsertOneNonJobByStableKey(payload, stableKey) {
 
   const existingId = await findExistingNonJobByStableKey(null, payloadWithIntegration, stableKey);
   if (existingId) {
-    await servicetitan.updateNonJob(existingId, payloadWithIntegration);
-    return existingId;
+    const result = await servicetitan.updateNonJob(existingId, payloadWithIntegration);
+    if (result.status === 'updated') recordCapacity(summary, existingId, result.capacity);
+    if (result.status !== 'missing') return existingId;
   }
 
-  const createdId = await servicetitan.createNonJob(payloadWithIntegration);
+  const createdId = await createBlock(payloadWithIntegration, summary);
   console.log('sync.huddle.create', {
     technicianId: String(payload.technicianId),
     appointmentId: String(createdId),
@@ -184,10 +210,10 @@ async function deleteOneNonJobByStableKey(payload, stableKey) {
   return true;
 }
 
-async function upsertServiceTitanAppointments(userConfig, event, existingMapping) {
+async function upsertServiceTitanAppointments(userConfig, event, existingMapping, summary, currentIds) {
   const payloads = mapEventToServiceTitanPayloads(event, userConfig);
   const previousIds = existingMapping ? parseJsonArray(existingMapping.st_nonjob_ids_json) : [];
-  const currentIds = [];
+  let inactive = false;
 
   for (let index = 0; index < payloads.length; index += 1) {
     const payload = payloads[index];
@@ -215,22 +241,18 @@ async function upsertServiceTitanAppointments(userConfig, event, existingMapping
     }
 
     if (appointmentId) {
-      try {
-        await servicetitan.updateNonJob(appointmentId, payloadWithIntegration);
-      } catch (error) {
-        const previousId = appointmentId;
-        appointmentId = await servicetitan.createNonJob(payloadWithIntegration);
-        try {
-          await servicetitan.deleteNonJob(previousId);
-        } catch (deleteError) {
-          console.warn('sync.upsert.reconcile.delete_previous_failed', {
-            appointmentId: previousId,
-            message: deleteError.message,
-          });
-        }
+      const result = await servicetitan.updateNonJob(appointmentId, payloadWithIntegration);
+      if (result.status === 'updated') recordCapacity(summary, appointmentId, result.capacity);
+      if (result.status === 'missing') appointmentId = null;
+      if (result.status === 'inactive') {
+        inactive = true;
+        console.warn('sync.upsert.block.inactive', { appointmentId: String(appointmentId) });
+        currentIds.push(appointmentId);
+        continue;
       }
-    } else {
-      appointmentId = await servicetitan.createNonJob(payloadWithIntegration);
+    }
+    if (!appointmentId) {
+      appointmentId = await createBlock(payloadWithIntegration, summary);
     }
 
     // Never log subjects; stableKey contains iCalUId, so log hash only.
@@ -248,7 +270,27 @@ async function upsertServiceTitanAppointments(userConfig, event, existingMapping
     await servicetitan.deleteNonJob(previousIds[index]);
   }
 
-  return currentIds;
+  return { inactive };
+}
+
+// Not fully synced: keep the block ids we know (so a retry makes no duplicates) with the OLD key, so it is retried.
+async function saveUnsyncedIds(userConfig, stableKey, event, existingMapping, currentIds) {
+  const previousIds = existingMapping ? parseJsonArray(existingMapping.st_nonjob_ids_json) : [];
+  const ids = [...currentIds, ...previousIds.slice(currentIds.length)].map(String);
+  if (JSON.stringify(ids) === JSON.stringify(previousIds.map(String))) return;
+  try {
+    await stateStore.upsertEventMap(
+      userConfig.outlook_upn,
+      stableKey,
+      ids,
+      existingMapping ? existingMapping.last_hash || '' : '',
+      'ACTIVE',
+      event.id,
+      { iCalUId: event.iCalUId || null, startUtcIso: event.start || null, endUtcIso: event.end || null },
+    );
+  } catch (error) {
+    console.warn('sync.upsert.save_partial_ids_failed', { appointmentIds: ids, message: error.message });
+  }
 }
 
 async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
@@ -380,7 +422,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
           endUtcIso,
         });
 
-        await upsertOneNonJobByStableKey(payload, nonJobStableKey);
+        await upsertOneNonJobByStableKey(payload, nonJobStableKey, summary);
       }
     }
 
@@ -397,12 +439,23 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     return;
   }
 
-  if (existingMapping && existingMapping.last_hash === dedupeKey) {
+  if (existingMapping && isSameDedupeKey(existingMapping.last_hash, dedupeKey)) {
     summary.eventsSkipped += 1;
     return;
   }
 
-  const appointmentIds = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping);
+  const appointmentIds = [];
+  try {
+    const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds);
+    if (inactive) {
+      await saveUnsyncedIds(userConfig, stableKey, normalizedEvent, existingMapping, appointmentIds);
+      summary.eventsSkipped += 1;
+      return;
+    }
+  } catch (error) {
+    await saveUnsyncedIds(userConfig, stableKey, normalizedEvent, existingMapping, appointmentIds);
+    throw error;
+  }
   try {
     await stateStore.upsertEventMap(
       userConfig.outlook_upn,
@@ -459,6 +512,10 @@ async function processUserEvents(userConfig, rawEvents, summary) {
         message: error.message,
       });
     }
+  }
+
+  if (summary.capacity.sent > 0) {
+    console.log('sync.capacity.readback', JSON.stringify(summary.capacity));
   }
 }
 
@@ -742,6 +799,7 @@ async function runSyncCycle() {
       summary.eventsUpserted += userSummary.eventsUpserted;
       summary.eventsSkipped += userSummary.eventsSkipped;
       summary.errors.push(...userSummary.errors);
+      addCapacity(summary, userSummary);
       console.log('sync.cycle.user.complete', {
         userUpn: userConfig.outlook_upn,
         eventsFetched: userSummary.eventsFetched,
@@ -761,11 +819,14 @@ async function runSyncCycle() {
   }
 
   summary.finishedAt = new Date().toISOString();
+  console.log('sync.cycle.capacity', JSON.stringify(summary.capacity));
   console.log('sync.cycle.complete', summary);
   return summary;
 }
 
 module.exports = {
+  createSummary,
+  processUserEvents,
   runDeltaSyncForUser,
   runBackfillLast30DaysForUser,
   runBackfillLast30DaysAllUsers,
