@@ -160,7 +160,9 @@ async function dedupeNonJobsThisWeekForward(options = {}) {
 
         // Keep one best candidate for this slot and delete the rest.
         const keep = pickEntryToKeep(entries, referenced);
-        const toDelete = entries.filter((e) => e.id !== keep.id);
+        // Our blocks look like the office's (same flags), so another title in the slot is left alone.
+        const name = (e) => String(e.appt?.name || '').trim();
+        const toDelete = entries.filter((e) => e.id !== keep.id && (name(e) === name(keep) || name(e) === 'Busy'));
         if (toDelete.length === 0) continue;
         summary.duplicateGroupsFound += 1;
         summary.appointmentsToDelete += toDelete.length;

@@ -270,3 +270,21 @@ test('a block the sync just wrote is recognised by cleanup', async () => {
 test('the stable event key is unchanged, so existing mappings are still found', () => {
   assert.equal(getStableEventKey(normalizeGraphEvent(rawEvent())), 'uid-1:2026-12-16T16:00:00.000Z:2026-12-16T17:00:00.000Z');
 });
+
+test('dedupe cleanup deletes a same-named or Busy copy, never another title in the same slot (an office block)', async (t) => {
+  const sheets = require('../src/services/sheets');
+  const { dedupeNonJobsThisWeekForward } = require('../src/services/cleanup');
+  t.mock.method(sheets, 'readSheetRows', async () => [['', '', '["10"]']]);
+  t.mock.method(sheets, 'getTechMap', async () => [{ enabled: true, st_technician_id: '100', outlook_upn: 'tech@example.com' }]);
+  const slot = { start: '2026-12-16T16:00:00Z', duration: '01:00:00' };
+  t.mock.method(servicetitan, 'listNonJobs', async () => [
+    block(9, { ...slot, name: 'Office training' }),
+    block(10, { ...slot, name: 'Block' }),
+    block(11, { ...slot, name: 'Block' }),
+    block(12, { ...slot, name: 'Busy' }),
+  ]);
+  const deleted = [];
+  t.mock.method(servicetitan, 'deleteNonJob', async (id) => { deleted.push(id); });
+  await dedupeNonJobsThisWeekForward({ dryRun: false });
+  assert.deepEqual(deleted.sort(), ['11', '12']);
+});
