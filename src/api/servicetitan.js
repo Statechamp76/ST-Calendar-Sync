@@ -1,9 +1,9 @@
 const { getSecrets } = require('../utils/secrets');
 const { DateTime } = require('luxon');
 const { extractIntegrationExternalId } = require('../utils/externalData');
-const { assertNoTimesheetCode } = require('../utils/nonJobWriteGuard');
+const { assertNoTimesheetCode, assertRequestBodyHasNoTimesheetCode } = require('../utils/nonJobWriteGuard');
 
-const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH']);
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 let accessTokenCache = {
     token: null,
@@ -78,10 +78,9 @@ async function stApiRequest(endpoint, options = {}) {
     // The write seam (PL-802): every non-job write passes here, so no caller can send a timesheet code.
     const method = String(options.method || 'GET').toUpperCase();
     if (WRITE_METHODS.has(method) && /\/non-job-appointments(\/|\?|$)/.test(endpoint)) {
-        // Every caller sends JSON.stringify output; a body that is not JSON throws here and is not sent (fail closed).
-        const body = typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
+        // Every caller sends JSON.stringify output; any other body (Buffer, Blob, stream, unparsable) is refused.
         const id = (endpoint.match(/\/non-job-appointments\/([^/?]+)/) || [])[1] || null;
-        assertNoTimesheetCode(body, { op: `${method} non-job`, appointmentId: id });
+        assertRequestBodyHasNoTimesheetCode(options.body, { op: `${method} non-job`, appointmentId: id });
     }
 
     const token = await getAccessToken();

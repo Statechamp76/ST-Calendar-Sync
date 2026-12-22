@@ -9,7 +9,10 @@ This file is the project's "internal memory". When asked about current status, i
 - `src/utils/nonJobWriteGuard.js` refuses any non-job write whose body sets a timesheet or pay field (key matching
   `timesheet`, `paid`, `payroll`, `paytype`, `earning`, any case, nested too; `null`, `0`, `''` and absent mean no code).
 - It runs at the top of `createNonJob` / `updateNonJob` (before the GET) and in `stApiRequest` for every
-  POST/PUT/PATCH to `/non-job-appointments`, before the token fetch, so a refused write makes no HTTP call.
+  POST/PUT/PATCH/DELETE to `/non-job-appointments`, before the token fetch, so a refused write makes no HTTP call.
+  At the seam a body must be absent, a JSON string or a plain object; anything else (Buffer, typed array, ArrayBuffer,
+  Blob, URLSearchParams, FormData, stream) or an unparsable string is refused (`reason` in the log). A body-less
+  DELETE passes.
 - A refusal throws (`error.code = 'NONJOB_TIMESHEET_CODE_REFUSED'`) and logs
   `servicetitan.nonjob.timesheet_code_refused` with `{ op, appointmentId, fields }` (ids and field names only).
 - Same rule as Elevated OS PL-778 (D-3371). `ST_TIMESHEET_CODE_ID` stays ignored; remove it from the Cloud Run service
