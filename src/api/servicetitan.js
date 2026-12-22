@@ -1,6 +1,9 @@
 const { getSecrets } = require('../utils/secrets');
 const { DateTime } = require('luxon');
 const { extractIntegrationExternalId } = require('../utils/externalData');
+const { assertNoTimesheetCode, assertRequestBodyHasNoTimesheetCode } = require('../utils/nonJobWriteGuard');
+
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 let accessTokenCache = {
     token: null,
@@ -72,6 +75,14 @@ async function getAccessToken() {
  * @returns {Promise<object>} JSON response from the API.
  */
 async function stApiRequest(endpoint, options = {}) {
+    // The write seam (PL-802): every non-job write passes here, so no caller can send a timesheet code.
+    const method = String(options.method || 'GET').toUpperCase();
+    if (WRITE_METHODS.has(method) && /\/non-job-appointments(\/|\?|$)/.test(endpoint)) {
+        // Every caller sends JSON.stringify output; any other body (Buffer, Blob, stream, unparsable) is refused.
+        const id = (endpoint.match(/\/non-job-appointments\/([^/?]+)/) || [])[1] || null;
+        assertRequestBodyHasNoTimesheetCode(options.body, { op: `${method} non-job`, appointmentId: id });
+    }
+
     const token = await getAccessToken();
     const secrets = await getSecrets(['SERVICETITAN_TENANT_ID']);
     const tenantId = secrets.SERVICETITAN_TENANT_ID;
@@ -177,11 +188,12 @@ async function readBackNonJob(appointmentId, integrationGuid, integrationExterna
 }
 
 /**
- * Creates a ServiceTitan Non-Job Appointment. Never sends a timesheet code (PL-715).
+ * Creates a ServiceTitan Non-Job Appointment. Never sends a timesheet code (PL-715); refuses one (PL-802).
  * @param {object} appointmentData - Data for the new appointment.
  * @returns {Promise<{id: string|number, capacity: string}>} The new id and the capacity read-back.
  */
 async function createNonJob(appointmentData) {
+    assertNoTimesheetCode(appointmentData, { op: 'create' });
     // Avoid logging appointment names (could contain customer/private data). Keep logs minimal.
     console.log('Creating Non-Job Appointment', {
         technicianId: appointmentData.technicianId,
@@ -231,6 +243,7 @@ async function createNonJob(appointmentData) {
  *   inactive block is not written (that could bring it back beside the copy).
  */
 async function updateNonJob(appointmentId, updateData) {
+    assertNoTimesheetCode(updateData, { op: 'update', appointmentId });
     let current;
     try {
         current = await getNonJob(appointmentId);
@@ -420,4 +433,5 @@ module.exports = {
     getNonJob,
     listNonJobs,
     listTechnicians,
+    stApiRequest,
 };
