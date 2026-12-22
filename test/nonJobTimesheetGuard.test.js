@@ -8,7 +8,15 @@ for (const k of ['RUN_SYNC_AUDIENCE', 'GRAPH_CLIENT_ID', 'GRAPH_CLIENT_SECRET', 
 }
 delete process.env.ST_STRICT_EXTERNALDATA;
 
-const servicetitan = require('../src/api/servicetitan');
+const SERVICETITAN = require.resolve('../src/api/servicetitan');
+let servicetitan;
+// A fresh module empties its token cache, so every "no token or fetch call" assertion can see a token fetch.
+// Reloaded before each test and again by each stub(), so each loop iteration inside a test starts cold too.
+function freshServicetitan() {
+  delete require.cache[SERVICETITAN];
+  servicetitan = require(SERVICETITAN);
+}
+test.beforeEach(freshServicetitan);
 const { mapEventToServiceTitanPayloads } = require('../src/services/mapping');
 
 const block = (id, over = {}) => ({
@@ -23,6 +31,7 @@ const data = (over = {}) => ({
 
 /** Counts every fetch (token included) and answers like ServiceTitan. */
 function stub(records = [block(5)]) {
+  freshServicetitan();
   const store = new Map(records.map((r) => [String(r.id), r]));
   const calls = [];
   const logs = [];
