@@ -4,6 +4,17 @@ Last updated: 2026-02-12 (Firestore migration prep)
 
 This file is the project's "internal memory". When asked about current status, incident runbooks, or how syncing works, consult this file first.
 
+## 2026-12-22 Update: a timesheet code is refused (PL-802, D-3553)
+
+- `src/utils/nonJobWriteGuard.js` refuses any non-job write whose body sets a timesheet or pay field (key matching
+  `timesheet`, `paid`, `payroll`, `paytype`, `earning`, any case, nested too; `null`, `0`, `''` and absent mean no code).
+- It runs at the top of `createNonJob` / `updateNonJob` (before the GET) and in `stApiRequest` for every
+  POST/PUT/PATCH to `/non-job-appointments`, before the token fetch, so a refused write makes no HTTP call.
+- A refusal throws (`error.code = 'NONJOB_TIMESHEET_CODE_REFUSED'`) and logs
+  `servicetitan.nonjob.timesheet_code_refused` with `{ op, appointmentId, fields }` (ids and field names only).
+- Same rule as Elevated OS PL-778 (D-3371). `ST_TIMESHEET_CODE_ID` stays ignored; remove it from the Cloud Run service
+  anyway (OD #11232): code older than PL-715 has neither the guard nor the ignore.
+
 ## 2026-12-08 Update: no timesheet code (PL-715, D-3118)
 
 Operator: the timesheet code must not come through. This replaces the 2026-10-23 note below and PR 5.
