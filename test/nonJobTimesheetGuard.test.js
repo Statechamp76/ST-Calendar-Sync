@@ -127,3 +127,40 @@ test('ST_TIMESHEET_CODE_ID set (307) has no effect: payloads and writes carry no
     delete process.env.ST_TIMESHEET_CODE_ID;
   }
 });
+
+// Codex review (PL-802, P2): a body that is not a JSON string or a plain object could carry a code past the scan.
+test('a non-job write whose body is not a JSON string or a plain object is refused, no token or fetch call', async () => {
+  const json = JSON.stringify({ ...data(), timesheetCodeId: 307 });
+  const clean = JSON.stringify(data());
+  const bodies = {
+    buffer: Buffer.from(json),
+    uint8array: new TextEncoder().encode(json),
+    arraybuffer: new TextEncoder().encode(clean).buffer,
+    cleanBuffer: Buffer.from(clean),
+    urlSearchParams: new URLSearchParams({ timesheetCodeId: '307' }),
+    blob: new Blob([json]),
+    unparsable: '{"timesheetCodeId":307',
+  };
+  for (const [name, body] of Object.entries(bodies)) {
+    const s = stub();
+    await assert.rejects(s.quiet(() => servicetitan.stApiRequest('/non-job-appointments', { method: 'POST', body })),
+      isRefusal, name);
+    assert.equal(s.calls.length, 0, name);
+    assert.equal(s.refusals().length, 1, name);
+  }
+});
+
+test('a DELETE with a timesheet field in its body is refused, no HTTP call', async () => {
+  const s = stub();
+  await assert.rejects(s.quiet(() => servicetitan.stApiRequest('/non-job-appointments/5', {
+    method: 'DELETE', body: JSON.stringify({ timesheetCodeId: 307 }),
+  })), isRefusal);
+  assert.equal(s.calls.length, 0);
+});
+
+test('a plain DELETE (no body) passes', async () => {
+  const s = stub();
+  await s.quiet(() => servicetitan.deleteNonJob(5));
+  assert.equal(s.calls.filter((c) => c.method === 'DELETE').length, 1);
+  assert.equal(s.refusals().length, 0);
+});
