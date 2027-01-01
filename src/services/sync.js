@@ -28,6 +28,7 @@ function createSummary() {
     calendarsProcessed: 0,
     eventsFetched: 0,
     eventsUpserted: 0,
+    blocksRecreated: 0,
     eventsSkipped: 0,
     skipReasons: {},
     // removeTechnicianFromCapacityPlanning=true: writes sent, and what ServiceTitan read back.
@@ -313,9 +314,28 @@ async function saveUnsyncedIds(userConfig, stableKey, event, existingMapping, cu
   }
 }
 
+// The sync removed this event's block and holds no block for it now.
+function hasLostBlock(mapping) {
+  return ['DELETED', 'ROLLED_BACK'].includes(mapping.status) && parseJsonArray(mapping.st_nonjob_ids_json).length === 0;
+}
+
+// Why an unedited event with no block must stay without one, or null. Fails closed: no answer, no block.
+async function reasonNotToRecreate(userConfig, event) {
+  if (DateTime.fromISO(event.end, { zone: 'utc' }) <= DateTime.utc()) return 'deleted_event_past';
+  try {
+    const { job, block } = await servicetitan.findStartingAt(userConfig.st_technician_id, event.start);
+    if (job) return 'deleted_job_already_booked';
+    return block ? 'deleted_block_already_there' : null;
+  } catch (error) {
+    console.warn('sync.recreate.slot_check_failed', JSON.stringify({ statusCode: error.statusCode || null }));
+    return 'deleted_slot_check_failed';
+  }
+}
+
 async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
   const stableKey = getStableEventKey(normalizedEvent);
-  const existingMapping = await stateStore.getEventMap(stableKey, userConfig.outlook_upn);
+  let existingMapping = await stateStore.getEventMap(stableKey, userConfig.outlook_upn);
+  let recreating = false;
   const dedupeKey = getEventDedupeKey(normalizedEvent);
 
   // Graph delta tombstones (`@removed`) must delete any mapped ST records.
@@ -460,10 +480,15 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
   }
 
   if (existingMapping && isSameDedupeKey(existingMapping.last_hash, dedupeKey)) {
-    // A DELETED mapping keeps its last hash, so an event that comes back unedited lands here with no block.
-    const reason = existingMapping.status === 'DELETED' ? 'unchanged_mapping_deleted' : 'unchanged';
-    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, reason);
-    return;
+    // A deleted mapping keeps its last hash, so an event that comes back unedited lands here with no block.
+    const reason = hasLostBlock(existingMapping) ? await reasonNotToRecreate(userConfig, normalizedEvent) : 'unchanged';
+    if (reason) {
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, reason);
+      return;
+    }
+    // From here on it is a new event: a failure must not leave the old hash behind, or it would be skipped again.
+    existingMapping = null;
+    recreating = true;
   }
 
   const appointmentIds = [];
@@ -511,6 +536,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     throw error;
   }
   summary.eventsUpserted += 1;
+  if (recreating) summary.blocksRecreated += 1;
 }
 
 async function processUserEvents(userConfig, rawEvents, summary) {
@@ -540,11 +566,12 @@ async function processUserEvents(userConfig, rawEvents, summary) {
     }
   }
 
-  if (summary.eventsSkipped > 0) {
+  if (summary.eventsSkipped > 0 || summary.blocksRecreated > 0) {
     console.log('sync.user.skip_reasons', JSON.stringify({
       userUpn: userConfig.outlook_upn,
       eventsFetched: summary.eventsFetched,
       eventsUpserted: summary.eventsUpserted,
+      blocksRecreated: summary.blocksRecreated,
       skipReasons: summary.skipReasons,
     }));
   }
@@ -699,6 +726,7 @@ async function runBackfillNext90DaysAllUsers() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
       addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
@@ -738,6 +766,7 @@ async function runBackfillLast30DaysAllUsers() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
       addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
@@ -833,6 +862,7 @@ async function runSyncCycle() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
       addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);

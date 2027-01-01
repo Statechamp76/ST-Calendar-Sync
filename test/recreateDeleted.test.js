@@ -24,7 +24,7 @@ const rawEvent = (startMs = next.getTime(), over = {}) => ({
 const keyOf = (event) => getEventDedupeKey(normalizeGraphEvent(event));
 const deleted = (event, status = 'DELETED') => ({ st_nonjob_ids_json: '[]', last_hash: keyOf(event), status });
 
-function harness({ mapping, jobs = [], jobStatus = 200, failSave = false, failPostAfter = Infinity }) {
+function harness({ mapping, officeBlocks = [], jobs = [], jobStatus = 200, failSave = false, failPostAfter = Infinity }) {
   const calls = [];
   const blocks = new Map();
   let map = mapping;
@@ -42,7 +42,7 @@ function harness({ mapping, jobs = [], jobStatus = 200, failSave = false, failPo
       blocks.set(String(newId), { id: newId, active: true, ...JSON.parse(options.body) });
       return reply(200, { id: newId });
     }
-    if (method === 'GET' && !id) return reply(200, { data: [...blocks.values()] });
+    if (method === 'GET' && !id) return reply(200, { data: [...blocks.values(), ...officeBlocks] });
     if (method === 'DELETE') { blocks.delete(id); return reply(204); }
     return blocks.has(id) ? reply(200, blocks.get(id)) : reply(404, {});
   };
@@ -77,6 +77,10 @@ test('an unedited event whose block the sync deleted gets one block back, and on
   const url = new URL(h.calls.find((c) => c.url.includes('/jpm/v2/')).url);
   assert.equal(url.pathname, '/jpm/v2/tenant/test/appointments');
   assert.equal(url.searchParams.get('technicianId'), '100');
+  assert.ok(url.searchParams.get('startsBefore'));
+  // The non-job list ignores startsBefore.
+  const blockUrl = new URL(h.calls.find((c) => c.url.includes('/non-job-appointments?')).url);
+  assert.ok(blockUrl.searchParams.get('startsOnOrBefore'));
 });
 
 test('an event already booked as a job for that technician gets no non-job copy, on any run', async () => {
@@ -88,6 +92,20 @@ test('an event already booked as a job for that technician gets no non-job copy,
     assert.equal(summary.blocksRecreated, 0);
   }
   assert.equal(h.posts(), 0);
+});
+
+test('a block already there for that technician at that time (saved by the office) gets no second copy', async () => {
+  const event = rawEvent();
+  const copy = { id: 55, active: true, technicianId: 100, start: `${event.start.dateTime}Z` };
+  const h = harness({ mapping: deleted(event), officeBlocks: [copy] });
+  const summary = await h.run(event);
+  assert.deepEqual(summary.skipReasons, { deleted_block_already_there: 1 });
+  assert.equal(h.posts(), 0);
+  for (const other of [{ ...copy, active: false }, { ...copy, technicianId: 200 }]) {
+    const h2 = harness({ mapping: deleted(event), officeBlocks: [other] });
+    await h2.run(event);
+    assert.equal(h2.posts(), 1);
+  }
 });
 
 test('a canceled job, or a job at another time, does not hold the block back', async () => {
@@ -103,7 +121,7 @@ test('when the job check cannot be read, nothing is created', async () => {
   const event = rawEvent();
   const h = harness({ mapping: deleted(event), jobStatus: 403 });
   const summary = await h.run(event);
-  assert.deepEqual(summary.skipReasons, { deleted_job_check_failed: 1 });
+  assert.deepEqual(summary.skipReasons, { deleted_slot_check_failed: 1 });
   assert.equal(h.posts(), 0);
 });
 

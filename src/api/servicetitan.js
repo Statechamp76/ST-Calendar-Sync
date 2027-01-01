@@ -69,15 +69,16 @@ async function getAccessToken() {
  * Makes an authenticated request to the ServiceTitan API.
  * @param {string} endpoint - The API endpoint relative to the base URL.
  * @param {object} options - Fetch options.
+ * @param {string} api - The ServiceTitan API the endpoint belongs to.
  * @returns {Promise<object>} JSON response from the API.
  */
-async function stApiRequest(endpoint, options = {}) {
+async function stApiRequest(endpoint, options = {}, api = 'dispatch') {
     const token = await getAccessToken();
     const secrets = await getSecrets(['SERVICETITAN_TENANT_ID']);
     const tenantId = secrets.SERVICETITAN_TENANT_ID;
     const appKey = (process.env.SERVICETITAN_APP_KEY || '').trim();
 
-    const baseUrl = `https://api.servicetitan.io/dispatch/v2/tenant/${tenantId}`;
+    const baseUrl = `https://api.servicetitan.io/${api}/v2/tenant/${tenantId}`;
 
     const defaultHeaders = {
         'Authorization': `Bearer ${token}`,
@@ -374,6 +375,29 @@ async function listNonJobs(options = {}) {
     throw lastError || new Error('Failed to list non-job appointments');
 }
 
+/**
+ * What already starts at this minute for the technician: a job appointment (not canceled), an active non-job block.
+ * Throws when either list cannot be read.
+ * @returns {Promise<{job: boolean, block: boolean}>}
+ */
+async function findStartingAt(technicianId, startUtcIso) {
+    const start = DateTime.fromISO(startUtcIso, { zone: 'utc' }).startOf('minute');
+    const end = start.plus({ minutes: 1 }).toISO();
+    const list = async (endpoint, api, until) => {
+        const query = buildQuery({ technicianId, startsOnOrAfter: start.toISO(), ...until, pageSize: 200 });
+        const data = await stApiRequest(`${endpoint}${query}`, { method: 'GET' }, api);
+        if (!data || !Array.isArray(data.data) || data.hasMore) throw new Error('Unreadable appointment list');
+        return data.data.filter((a) => +DateTime.fromISO(a.start, { zone: 'utc' }).startOf('minute') === +start);
+    };
+    const jobs = await list('/appointments', 'jpm', { startsBefore: end });
+    // This list ignores startsBefore (read live 2027-01-01).
+    const blocks = await list('/non-job-appointments', 'dispatch', { startsOnOrBefore: end });
+    return {
+        job: jobs.some((a) => a.status !== 'Canceled'),
+        block: blocks.some((a) => a.active !== false && String(a.technicianId) === String(technicianId)),
+    };
+}
+
 async function listTechnicians(options = {}) {
     const {
         page = 1,
@@ -419,5 +443,6 @@ module.exports = {
     deleteNonJob,
     getNonJob,
     listNonJobs,
+    findStartingAt,
     listTechnicians,
 };

@@ -87,7 +87,7 @@ const CASES = [
   ['huddle_other_mailbox', rawEvent(huddle), { env: { DISABLE_HUDDLE_SYNC: 'false' } }],
   ['show_as_free', rawEvent({ showAs: 'free' }), {}],
   ['unchanged', rawEvent(), { mapping: mapped(rawEvent()) }],
-  ['unchanged_mapping_deleted', rawEvent(), { mapping: mapped(rawEvent(), { status: 'DELETED', st_nonjob_ids_json: '[]' }) }],
+  ['deleted_event_past', rawEvent(), { mapping: mapped(rawEvent(), { status: 'DELETED', st_nonjob_ids_json: '[]' }) }],
   ['block_inactive_in_servicetitan', rawEvent(), { mapping: mapped(rawEvent(), { last_hash: 'old' }), update: { status: 'inactive' } }],
 ];
 
@@ -154,7 +154,7 @@ test('/run-sync adds the reasons up across users, as a JSON line and per user', 
   assert.deepEqual(JSON.parse(line[1]), { show_as_free: 2, removed: 1 });
   const perUser = logs.filter((l) => l[0] === 'sync.user.skip_reasons').map((l) => JSON.parse(l[1]));
   assert.deepEqual(perUser, [
-    { userUpn: 'tech@example.com', eventsFetched: 1, eventsUpserted: 0, skipReasons: { show_as_free: 1 } },
-    { userUpn: 'other@example.com', eventsFetched: 2, eventsUpserted: 0, skipReasons: { show_as_free: 1, removed: 1 } },
+    { userUpn: 'tech@example.com', eventsFetched: 1, eventsUpserted: 0, blocksRecreated: 0, skipReasons: { show_as_free: 1 } },
+    { userUpn: 'other@example.com', eventsFetched: 2, eventsUpserted: 0, blocksRecreated: 0, skipReasons: { show_as_free: 1, removed: 1 } },
   ]);
 });
