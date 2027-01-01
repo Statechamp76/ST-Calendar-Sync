@@ -116,6 +116,12 @@ test('skip reason: duplicate_in_batch counts only the second copy', async () => 
   assert.deepEqual(skips.map((s) => s.reason), ['unchanged', 'duplicate_in_batch']);
 });
 
+test('skip reason: missing_id', async () => {
+  const { summary, writes } = await run([rawEvent({ id: undefined })]);
+  assert.deepEqual(summary.skipReasons, { missing_id: 1 });
+  assert.deepEqual(writes, []);
+});
+
 test('a synced event logs no skip and counts no reason', async () => {
   const { summary, skips, writes } = await run([rawEvent()]);
   assert.deepEqual(writes, ['create']);

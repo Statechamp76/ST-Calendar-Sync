@@ -515,9 +515,13 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
 
 async function processUserEvents(userConfig, rawEvents, summary) {
   const seen = new Set();
-  const normalizedEvents = rawEvents.map(normalizeGraphEvent).filter((event) => Boolean(event.id));
+  const normalizedEvents = rawEvents.map(normalizeGraphEvent);
 
   for (const event of normalizedEvents) {
+    if (!event.id) {
+      recordSkip(summary, userConfig.outlook_upn, event, 'missing_id');
+      continue;
+    }
     const dedupeKey = getEventDedupeKey(event);
     if (seen.has(dedupeKey)) {
       recordSkip(summary, userConfig.outlook_upn, event, 'duplicate_in_batch');
