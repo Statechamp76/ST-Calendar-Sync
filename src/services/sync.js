@@ -231,7 +231,7 @@ async function deleteOneNonJobByStableKey(payload, stableKey) {
   return true;
 }
 
-async function upsertServiceTitanAppointments(userConfig, event, existingMapping, summary, currentIds) {
+async function upsertServiceTitanAppointments(userConfig, event, existingMapping, summary, currentIds, createdIds) {
   const payloads = mapEventToServiceTitanPayloads(event, userConfig);
   const previousIds = existingMapping ? parseJsonArray(existingMapping.st_nonjob_ids_json) : [];
   let inactive = false;
@@ -274,6 +274,7 @@ async function upsertServiceTitanAppointments(userConfig, event, existingMapping
     }
     if (!appointmentId) {
       appointmentId = await createBlock(payloadWithIntegration, summary);
+      createdIds.push(appointmentId);
     }
 
     // Never log subjects; stableKey contains iCalUId, so log hash only.
@@ -492,8 +493,9 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
   }
 
   const appointmentIds = [];
+  const createdIds = [];
   try {
-    const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds);
+    const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds, createdIds);
     if (inactive) {
       await saveUnsyncedIds(userConfig, stableKey, normalizedEvent, existingMapping, appointmentIds);
       recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'block_inactive_in_servicetitan');
@@ -521,7 +523,8 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     // If we created ST records but could not record the mapping, delete the ST records so we don't
     // create orphan duplicates on the next run.
     if (!existingMapping) {
-      for (const appointmentId of appointmentIds) {
+      // A recreated event may have found one of its blocks still there: that one is not ours to roll back.
+      for (const appointmentId of recreating ? createdIds : appointmentIds) {
         try {
           await servicetitan.deleteNonJob(appointmentId);
         } catch (deleteError) {

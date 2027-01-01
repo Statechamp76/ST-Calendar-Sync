@@ -60,7 +60,7 @@ function harness({ mapping, officeBlocks = [], jobs = [], jobStatus = 200, failS
     try { await processUserEvents(USER, [event], summary); } finally { console.log = log; console.warn = warn; }
     return summary;
   };
-  return { run, calls, blocks, state, map: () => map, posts: () => calls.filter((c) => c.method === 'POST').length };
+  return { run, calls, blocks, state, map: () => map, reset: (m) => { map = m; }, posts: () => calls.filter((c) => c.method === 'POST').length };
 }
 const job = (event, over = {}) => ({ id: 7, start: `${event.start.dateTime}Z`, status: 'Scheduled', ...over });
 
@@ -164,4 +164,29 @@ test('a two-day event that fails half way is finished on the next run without a 
   const second = await h.run(event);
   assert.deepEqual(second.errors, []);
   assert.equal(h.blocks.size, 2);
+});
+
+test('a failed mapping save rolls back only the blocks this run created, not one it found', async () => {
+  const event = rawEvent(next.getTime(), { end: at(next.getTime() + 24 * HOUR) });
+  // First pass makes both days' blocks; keep the second day's as the block that was already there.
+  const h = harness({ mapping: deleted(event) });
+  await h.run(event);
+  assert.equal(h.blocks.size, 2);
+  h.blocks.delete('901');
+  h.blocks.set('900', h.blocks.get('902'));
+  h.blocks.delete('902');
+  h.blocks.get('900').id = 900;
+  h.reset(deleted(event));
+  h.state.failSave = true;
+  const summary = await h.run(event);
+  assert.equal(summary.errors.length, 1);
+  assert.deepEqual([...h.blocks.keys()], ['900']);
+});
+
+test('a listed appointment with no readable start fails the check, so nothing is created', async () => {
+  const event = rawEvent();
+  const h = harness({ mapping: deleted(event), officeBlocks: [{ id: 55, active: true, technicianId: 100, start: null }] });
+  const summary = await h.run(event);
+  assert.deepEqual(summary.skipReasons, { deleted_slot_check_failed: 1 });
+  assert.equal(h.posts(), 0);
 });

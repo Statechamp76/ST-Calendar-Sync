@@ -387,7 +387,11 @@ async function findStartingAt(technicianId, startUtcIso) {
         const query = buildQuery({ technicianId, startsOnOrAfter: start.toISO(), ...until, pageSize: 200 });
         const data = await stApiRequest(`${endpoint}${query}`, { method: 'GET' }, api);
         if (!data || !Array.isArray(data.data) || data.hasMore) throw new Error('Unreadable appointment list');
-        return data.data.filter((a) => +DateTime.fromISO(a.start, { zone: 'utc' }).startOf('minute') === +start);
+        return data.data.filter((a) => {
+            const startsAt = DateTime.fromISO(String(a.start), { zone: 'utc' });
+            if (!startsAt.isValid) throw new Error('Unreadable appointment start');
+            return +startsAt.startOf('minute') === +start;
+        });
     };
     const jobs = await list('/appointments', 'jpm', { startsBefore: end });
     // This list ignores startsBefore (read live 2027-01-01).
