@@ -339,6 +339,15 @@ Read recent logs:
 gcloud run services logs read st-calendar-sync --region us-central1 --freshness=10m --limit 200
 ```
 
+Why events were skipped (PL-852; one JSON line each, no subjects or raw event ids):
+
+- `sync.event.skipped`: `{ userUpn, eventIdHash, reason, startUtcIso }` per event.
+- `sync.user.skip_reasons`: counts per reason for one mailbox's run. `sync.cycle.skip_reasons`: for the whole `/run-sync`.
+- Reasons: `unchanged` (already in ServiceTitan, normal), `show_as_free`, `removed`, `missing_start_or_end`,
+  `all_day_excluded`, `huddle_sync_disabled`, `huddle_other_mailbox`, `duplicate_in_batch`,
+  `block_inactive_in_servicetitan`, `unchanged_mapping_deleted` (the sync deleted this event's block earlier and the
+  event is back unedited: it has **no** block and is skipped every run).
+
 Check scheduler config:
 
 ```powershell

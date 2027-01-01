@@ -66,7 +66,7 @@ async function run(events, { mapping = null, env = {}, update } = {}) {
   const summary = sync.createSummary();
   const logs = await capture(() => sync.processUserEvents(USER, events, summary));
   assert.deepEqual(summary.errors, []);
-  return { summary, writes, logs, skips: logs.filter((l) => l[0] === 'sync.event.skipped').map((l) => l[1]) };
+  return { summary, writes, logs, skips: logs.filter((l) => l[0] === 'sync.event.skipped').map((l) => JSON.parse(l[1])) };
 }
 
 const huddle = {
@@ -146,6 +146,9 @@ test('/run-sync adds the reasons up across users, as a JSON line and per user', 
   assert.equal(summary.eventsSkipped, 3);
   const line = logs.find((l) => l[0] === 'sync.cycle.skip_reasons');
   assert.deepEqual(JSON.parse(line[1]), { show_as_free: 2, removed: 1 });
-  const perUser = logs.filter((l) => l[0] === 'sync.cycle.user.complete').map((l) => l[1].skipReasons);
-  assert.deepEqual(perUser, [{ show_as_free: 1 }, { show_as_free: 1, removed: 1 }]);
+  const perUser = logs.filter((l) => l[0] === 'sync.user.skip_reasons').map((l) => JSON.parse(l[1]));
+  assert.deepEqual(perUser, [
+    { userUpn: 'tech@example.com', eventsFetched: 1, eventsUpserted: 0, skipReasons: { show_as_free: 1 } },
+    { userUpn: 'other@example.com', eventsFetched: 2, eventsUpserted: 0, skipReasons: { show_as_free: 1, removed: 1 } },
+  ]);
 });

@@ -29,10 +29,30 @@ function createSummary() {
     eventsFetched: 0,
     eventsUpserted: 0,
     eventsSkipped: 0,
+    skipReasons: {},
     // removeTechnicianFromCapacityPlanning=true: writes sent, and what ServiceTitan read back.
     capacity: { sent: 0, kept: 0, droppedIds: [], unreadIds: [] },
     errors: [],
   };
+}
+
+// One skipped event: a count per reason and one line (a JSON string: Cloud Run splits a printed object over
+// several entries). Never log the subject, attendees or raw event ids.
+function recordSkip(summary, userUpn, event, reason) {
+  summary.eventsSkipped += 1;
+  summary.skipReasons[reason] = (summary.skipReasons[reason] || 0) + 1;
+  console.log('sync.event.skipped', JSON.stringify({
+    userUpn,
+    eventIdHash: hashStableKey(getStableEventKey(event)),
+    reason,
+    startUtcIso: event.start,
+  }));
+}
+
+function addSkipReasons(total, part) {
+  for (const [reason, count] of Object.entries(part.skipReasons)) {
+    total.skipReasons[reason] = (total.skipReasons[reason] || 0) + count;
+  }
 }
 
 function parseJsonArray(value) {
@@ -305,12 +325,12 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (mappingByGid) {
       await deleteMappedEvent(userConfig.outlook_upn, mappingByGid.outlook_event_id, mappingByGid);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'removed');
     return;
   }
 
   if (!normalizedEvent.start || !normalizedEvent.end) {
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'missing_start_or_end');
     return;
   }
 
@@ -319,7 +339,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (existingMapping) {
       await deleteMappedEvent(userConfig.outlook_upn, stableKey, existingMapping);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'all_day_excluded');
     return;
   }
 
@@ -357,7 +377,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
         }
       }
 
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'huddle_sync_disabled');
       return;
     }
 
@@ -392,7 +412,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
         }
       }
 
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'huddle_other_mailbox');
       return;
     }
 
@@ -435,12 +455,14 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (existingMapping) {
       await deleteMappedEvent(userConfig.outlook_upn, stableKey, existingMapping);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'show_as_free');
     return;
   }
 
   if (existingMapping && isSameDedupeKey(existingMapping.last_hash, dedupeKey)) {
-    summary.eventsSkipped += 1;
+    // A DELETED mapping keeps its last hash, so an event that comes back unedited lands here with no block.
+    const reason = existingMapping.status === 'DELETED' ? 'unchanged_mapping_deleted' : 'unchanged';
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, reason);
     return;
   }
 
@@ -449,7 +471,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds);
     if (inactive) {
       await saveUnsyncedIds(userConfig, stableKey, normalizedEvent, existingMapping, appointmentIds);
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'block_inactive_in_servicetitan');
       return;
     }
   } catch (error) {
@@ -498,7 +520,7 @@ async function processUserEvents(userConfig, rawEvents, summary) {
   for (const event of normalizedEvents) {
     const dedupeKey = getEventDedupeKey(event);
     if (seen.has(dedupeKey)) {
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, event, 'duplicate_in_batch');
       continue;
     }
     seen.add(dedupeKey);
@@ -514,6 +536,14 @@ async function processUserEvents(userConfig, rawEvents, summary) {
     }
   }
 
+  if (summary.eventsSkipped > 0) {
+    console.log('sync.user.skip_reasons', JSON.stringify({
+      userUpn: userConfig.outlook_upn,
+      eventsFetched: summary.eventsFetched,
+      eventsUpserted: summary.eventsUpserted,
+      skipReasons: summary.skipReasons,
+    }));
+  }
   if (summary.capacity.sent > 0) {
     console.log('sync.capacity.readback', JSON.stringify(summary.capacity));
   }
@@ -666,6 +696,7 @@ async function runBackfillNext90DaysAllUsers() {
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       console.log('sync.backfill90.user.complete', {
         userUpn: userConfig.outlook_upn,
@@ -704,6 +735,7 @@ async function runBackfillLast30DaysAllUsers() {
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       console.log('sync.backfill30.user.complete', {
         userUpn: userConfig.outlook_upn,
@@ -798,6 +830,7 @@ async function runSyncCycle() {
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       addCapacity(summary, userSummary);
       console.log('sync.cycle.user.complete', {
@@ -819,6 +852,7 @@ async function runSyncCycle() {
   }
 
   summary.finishedAt = new Date().toISOString();
+  console.log('sync.cycle.skip_reasons', JSON.stringify(summary.skipReasons));
   console.log('sync.cycle.capacity', JSON.stringify(summary.capacity));
   console.log('sync.cycle.complete', summary);
   return summary;
