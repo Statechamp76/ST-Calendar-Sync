@@ -339,6 +339,18 @@ Read recent logs:
 gcloud run services logs read st-calendar-sync --region us-central1 --freshness=10m --limit 200
 ```
 
+Why events were skipped (PL-852; one JSON line each, no subjects or raw event ids):
+
+- `sync.event.skipped`: `{ userUpn, eventIdHash, reason, startUtcIso }` per event.
+- `sync.user.skip_reasons`: counts per reason for one mailbox's run. `sync.cycle.skip_reasons`: for the whole `/run-sync`.
+- Reasons: `unchanged` (already in ServiceTitan, normal), `show_as_free`, `removed`, `missing_id`, `missing_start_or_end`,
+  `all_day_excluded`, `huddle_sync_disabled`, `huddle_other_mailbox`, `duplicate_in_batch`,
+  `block_inactive_in_servicetitan`, `deleted_event_past`, `deleted_job_already_booked`, `deleted_block_already_there`,
+  `deleted_slot_check_failed`.
+- When the sync deleted an event's block and the event is back unedited, the next run that sees it makes the block
+  again (`blocksRecreated`), unless the event is over, a job or an active block already starts at that minute for that
+  technician, or those lists cannot be read (`jpm/v2 appointments` needs its own ServiceTitan scope). Those are the four `deleted_*` reasons.
+
 Check scheduler config:
 
 ```powershell

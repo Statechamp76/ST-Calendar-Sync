@@ -28,11 +28,32 @@ function createSummary() {
     calendarsProcessed: 0,
     eventsFetched: 0,
     eventsUpserted: 0,
+    blocksRecreated: 0,
     eventsSkipped: 0,
+    skipReasons: {},
     // removeTechnicianFromCapacityPlanning=true: writes sent, and what ServiceTitan read back.
     capacity: { sent: 0, kept: 0, droppedIds: [], unreadIds: [] },
     errors: [],
   };
+}
+
+// One skipped event: a count per reason and one line (a JSON string: Cloud Run splits a printed object over
+// several entries). Never log the subject, attendees or raw event ids.
+function recordSkip(summary, userUpn, event, reason) {
+  summary.eventsSkipped += 1;
+  summary.skipReasons[reason] = (summary.skipReasons[reason] || 0) + 1;
+  console.log('sync.event.skipped', JSON.stringify({
+    userUpn,
+    eventIdHash: hashStableKey(getStableEventKey(event)),
+    reason,
+    startUtcIso: event.start,
+  }));
+}
+
+function addSkipReasons(total, part) {
+  for (const [reason, count] of Object.entries(part.skipReasons)) {
+    total.skipReasons[reason] = (total.skipReasons[reason] || 0) + count;
+  }
 }
 
 function parseJsonArray(value) {
@@ -210,7 +231,7 @@ async function deleteOneNonJobByStableKey(payload, stableKey) {
   return true;
 }
 
-async function upsertServiceTitanAppointments(userConfig, event, existingMapping, summary, currentIds) {
+async function upsertServiceTitanAppointments(userConfig, event, existingMapping, summary, currentIds, createdIds) {
   const payloads = mapEventToServiceTitanPayloads(event, userConfig);
   const previousIds = existingMapping ? parseJsonArray(existingMapping.st_nonjob_ids_json) : [];
   let inactive = false;
@@ -253,6 +274,7 @@ async function upsertServiceTitanAppointments(userConfig, event, existingMapping
     }
     if (!appointmentId) {
       appointmentId = await createBlock(payloadWithIntegration, summary);
+      createdIds.push(appointmentId);
     }
 
     // Never log subjects; stableKey contains iCalUId, so log hash only.
@@ -293,9 +315,28 @@ async function saveUnsyncedIds(userConfig, stableKey, event, existingMapping, cu
   }
 }
 
+// The sync removed this event's block and holds no block for it now.
+function hasLostBlock(mapping) {
+  return ['DELETED', 'ROLLED_BACK'].includes(mapping.status) && parseJsonArray(mapping.st_nonjob_ids_json).length === 0;
+}
+
+// Why an unedited event with no block must stay without one, or null. Fails closed: no answer, no block.
+async function reasonNotToRecreate(userConfig, event) {
+  if (DateTime.fromISO(event.end, { zone: 'utc' }) <= DateTime.utc()) return 'deleted_event_past';
+  try {
+    const { job, block } = await servicetitan.findStartingAt(userConfig.st_technician_id, event.start);
+    if (job) return 'deleted_job_already_booked';
+    return block ? 'deleted_block_already_there' : null;
+  } catch (error) {
+    console.warn('sync.recreate.slot_check_failed', JSON.stringify({ statusCode: error.statusCode || null }));
+    return 'deleted_slot_check_failed';
+  }
+}
+
 async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
   const stableKey = getStableEventKey(normalizedEvent);
-  const existingMapping = await stateStore.getEventMap(stableKey, userConfig.outlook_upn);
+  let existingMapping = await stateStore.getEventMap(stableKey, userConfig.outlook_upn);
+  let recreating = false;
   const dedupeKey = getEventDedupeKey(normalizedEvent);
 
   // Graph delta tombstones (`@removed`) must delete any mapped ST records.
@@ -305,12 +346,12 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (mappingByGid) {
       await deleteMappedEvent(userConfig.outlook_upn, mappingByGid.outlook_event_id, mappingByGid);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'removed');
     return;
   }
 
   if (!normalizedEvent.start || !normalizedEvent.end) {
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'missing_start_or_end');
     return;
   }
 
@@ -319,7 +360,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (existingMapping) {
       await deleteMappedEvent(userConfig.outlook_upn, stableKey, existingMapping);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'all_day_excluded');
     return;
   }
 
@@ -357,7 +398,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
         }
       }
 
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'huddle_sync_disabled');
       return;
     }
 
@@ -392,7 +433,7 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
         }
       }
 
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'huddle_other_mailbox');
       return;
     }
 
@@ -435,21 +476,29 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     if (existingMapping) {
       await deleteMappedEvent(userConfig.outlook_upn, stableKey, existingMapping);
     }
-    summary.eventsSkipped += 1;
+    recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'show_as_free');
     return;
   }
 
   if (existingMapping && isSameDedupeKey(existingMapping.last_hash, dedupeKey)) {
-    summary.eventsSkipped += 1;
-    return;
+    // A deleted mapping keeps its last hash, so an event that comes back unedited lands here with no block.
+    const reason = hasLostBlock(existingMapping) ? await reasonNotToRecreate(userConfig, normalizedEvent) : 'unchanged';
+    if (reason) {
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, reason);
+      return;
+    }
+    // From here on it is a new event: a failure must not leave the old hash behind, or it would be skipped again.
+    existingMapping = null;
+    recreating = true;
   }
 
   const appointmentIds = [];
+  const createdIds = [];
   try {
-    const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds);
+    const { inactive } = await upsertServiceTitanAppointments(userConfig, normalizedEvent, existingMapping, summary, appointmentIds, createdIds);
     if (inactive) {
       await saveUnsyncedIds(userConfig, stableKey, normalizedEvent, existingMapping, appointmentIds);
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, normalizedEvent, 'block_inactive_in_servicetitan');
       return;
     }
   } catch (error) {
@@ -474,7 +523,8 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     // If we created ST records but could not record the mapping, delete the ST records so we don't
     // create orphan duplicates on the next run.
     if (!existingMapping) {
-      for (const appointmentId of appointmentIds) {
+      // A recreated event may have found one of its blocks still there: that one is not ours to roll back.
+      for (const appointmentId of recreating ? createdIds : appointmentIds) {
         try {
           await servicetitan.deleteNonJob(appointmentId);
         } catch (deleteError) {
@@ -489,16 +539,21 @@ async function processNormalizedEvent(userConfig, normalizedEvent, summary) {
     throw error;
   }
   summary.eventsUpserted += 1;
+  if (recreating) summary.blocksRecreated += 1;
 }
 
 async function processUserEvents(userConfig, rawEvents, summary) {
   const seen = new Set();
-  const normalizedEvents = rawEvents.map(normalizeGraphEvent).filter((event) => Boolean(event.id));
+  const normalizedEvents = rawEvents.map(normalizeGraphEvent);
 
   for (const event of normalizedEvents) {
+    if (!event.id) {
+      recordSkip(summary, userConfig.outlook_upn, event, 'missing_id');
+      continue;
+    }
     const dedupeKey = getEventDedupeKey(event);
     if (seen.has(dedupeKey)) {
-      summary.eventsSkipped += 1;
+      recordSkip(summary, userConfig.outlook_upn, event, 'duplicate_in_batch');
       continue;
     }
     seen.add(dedupeKey);
@@ -514,6 +569,15 @@ async function processUserEvents(userConfig, rawEvents, summary) {
     }
   }
 
+  if (summary.eventsSkipped > 0 || summary.blocksRecreated > 0) {
+    console.log('sync.user.skip_reasons', JSON.stringify({
+      userUpn: userConfig.outlook_upn,
+      eventsFetched: summary.eventsFetched,
+      eventsUpserted: summary.eventsUpserted,
+      blocksRecreated: summary.blocksRecreated,
+      skipReasons: summary.skipReasons,
+    }));
+  }
   if (summary.capacity.sent > 0) {
     console.log('sync.capacity.readback', JSON.stringify(summary.capacity));
   }
@@ -665,7 +729,9 @@ async function runBackfillNext90DaysAllUsers() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       console.log('sync.backfill90.user.complete', {
         userUpn: userConfig.outlook_upn,
@@ -703,7 +769,9 @@ async function runBackfillLast30DaysAllUsers() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       console.log('sync.backfill30.user.complete', {
         userUpn: userConfig.outlook_upn,
@@ -797,7 +865,9 @@ async function runSyncCycle() {
       summary.calendarsProcessed += userSummary.calendarsProcessed;
       summary.eventsFetched += userSummary.eventsFetched;
       summary.eventsUpserted += userSummary.eventsUpserted;
+      summary.blocksRecreated += userSummary.blocksRecreated;
       summary.eventsSkipped += userSummary.eventsSkipped;
+      addSkipReasons(summary, userSummary);
       summary.errors.push(...userSummary.errors);
       addCapacity(summary, userSummary);
       console.log('sync.cycle.user.complete', {
@@ -819,6 +889,7 @@ async function runSyncCycle() {
   }
 
   summary.finishedAt = new Date().toISOString();
+  console.log('sync.cycle.skip_reasons', JSON.stringify(summary.skipReasons));
   console.log('sync.cycle.capacity', JSON.stringify(summary.capacity));
   console.log('sync.cycle.complete', summary);
   return summary;
